@@ -14,39 +14,93 @@ import json
 import time
 import subprocess
 import threading
+import signal
 from datetime import datetime
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 # OpenAI SDKをインポート（Gemini互換）
 try:
     from openai import OpenAI
 except ImportError:
-    print("\nエラー: openai パッケージがインストールされていません。")
-    print("以下のコマンドでインストールしてください:")
-    print("  pip install openai")
+    print("\n╔══════════════════════════════════════════════════════════╗")
+    print("║  ERROR: openai パッケージがインストールされていません     ║")
+    print("╠══════════════════════════════════════════════════════════╣")
+    print("║  pip install openai                                      ║")
+    print("╚══════════════════════════════════════════════════════════╝")
     sys.exit(1)
 
 
 # 設定
 CONFIG = {
     "model": "gemini-2.5-pro",
+    "api_timeout": 180,       # API呼び出しのタイムアウト（秒）
+    "ffmpeg_timeout": 300,    # ffmpegのタイムアウト（秒）
+    "max_retries": 2,         # リトライ回数
+    "retry_delay": 3,         # リトライ間隔（秒）
 }
 
 
+class ProgressTracker:
+    """全体の進捗を追跡"""
+    def __init__(self, total_steps):
+        self.total_steps = total_steps
+        self.current_step = 0
+        self.start_time = time.time()
+        self.errors = []
+
+    def next_step(self, step_name):
+        self.current_step += 1
+        elapsed = time.time() - self.start_time
+        print(f"\n{'='*60}")
+        print(f"【ステップ {self.current_step}/{self.total_steps}】{step_name}")
+        print(f"  経過時間: {elapsed:.0f}秒")
+        print('='*60)
+
+    def add_error(self, error_msg):
+        self.errors.append({
+            'time': datetime.now().strftime('%H:%M:%S'),
+            'message': error_msg
+        })
+        print(f"\n  ⚠️  エラー記録: {error_msg}")
+
+    def summary(self):
+        elapsed = time.time() - self.start_time
+        print(f"\n{'='*60}")
+        print(f"処理サマリー")
+        print(f"{'='*60}")
+        print(f"  総処理時間: {elapsed:.0f}秒 ({elapsed/60:.1f}分)")
+        print(f"  エラー数: {len(self.errors)}")
+        if self.errors:
+            print(f"\n  エラー一覧:")
+            for err in self.errors:
+                print(f"    [{err['time']}] {err['message']}")
+
+
 class Spinner:
-    """処理中を示すスピナー"""
-    def __init__(self, message="処理中"):
+    """処理中を示すスピナー（タイムアウト警告付き）"""
+    def __init__(self, message="処理中", warn_after=60):
         self.message = message
         self.running = False
         self.thread = None
         self.start_time = None
+        self.warn_after = warn_after
+        self.warned = False
 
     def _spin(self):
         chars = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
         idx = 0
         while self.running:
             elapsed = time.time() - self.start_time
-            sys.stdout.write(f"\r  {chars[idx]} {self.message}... ({elapsed:.0f}秒経過)")
+
+            # 長時間経過の警告
+            if elapsed > self.warn_after and not self.warned:
+                self.warned = True
+                sys.stdout.write(f"\r" + " " * 80 + "\r")
+                print(f"  ⚠️  {self.warn_after}秒以上経過中... まだ処理中です")
+
+            status = "⚠️ " if elapsed > self.warn_after else ""
+            sys.stdout.write(f"\r  {chars[idx]} {status}{self.message}... ({elapsed:.0f}秒経過)")
             sys.stdout.flush()
             idx = (idx + 1) % len(chars)
             time.sleep(0.1)
@@ -54,20 +108,54 @@ class Spinner:
     def start(self):
         self.running = True
         self.start_time = time.time()
+        self.warned = False
         self.thread = threading.Thread(target=self._spin)
         self.thread.start()
 
-    def stop(self, success=True):
+    def stop(self, success=True, message=None):
         self.running = False
         if self.thread:
             self.thread.join()
         elapsed = time.time() - self.start_time
-        sys.stdout.write("\r" + " " * 70 + "\r")
+        sys.stdout.write("\r" + " " * 80 + "\r")
         sys.stdout.flush()
+
+        display_msg = message if message else self.message
         if success:
-            print(f"  ✓ {self.message} 完了 ({elapsed:.1f}秒)")
+            print(f"  ✓ {display_msg} 完了 ({elapsed:.1f}秒)")
         else:
-            print(f"  ✗ {self.message} 失敗 ({elapsed:.1f}秒)")
+            print(f"  ✗ {display_msg} 失敗 ({elapsed:.1f}秒)")
+
+        return elapsed
+
+
+def print_error_box(title, message, suggestion=None):
+    """エラーを目立つボックスで表示"""
+    print(f"\n  ╔{'═'*56}╗")
+    print(f"  ║  🚨 {title:<51} ║")
+    print(f"  ╠{'═'*56}╣")
+
+    # メッセージを複数行に分割
+    words = message.split()
+    lines = []
+    current_line = ""
+    for word in words:
+        if len(current_line) + len(word) + 1 <= 52:
+            current_line += (" " if current_line else "") + word
+        else:
+            lines.append(current_line)
+            current_line = word
+    if current_line:
+        lines.append(current_line)
+
+    for line in lines:
+        print(f"  ║  {line:<52} ║")
+
+    if suggestion:
+        print(f"  ╠{'═'*56}╣")
+        print(f"  ║  💡 {suggestion:<51} ║")
+
+    print(f"  ╚{'═'*56}╝\n")
 
 
 def ask_clip_settings():
@@ -83,9 +171,9 @@ def ask_clip_settings():
             num_clips = int(num_clips)
             if 1 <= num_clips <= 20:
                 break
-            print("1〜20の範囲で入力してください")
+            print("  ⚠️  1〜20の範囲で入力してください")
         except ValueError:
-            print("数字を入力してください")
+            print("  ⚠️  数字を入力してください")
 
     # 最小秒数
     while True:
@@ -94,9 +182,9 @@ def ask_clip_settings():
             min_duration = int(min_duration)
             if 5 <= min_duration <= 300:
                 break
-            print("5〜300の範囲で入力してください")
+            print("  ⚠️  5〜300の範囲で入力してください")
         except ValueError:
-            print("数字を入力してください")
+            print("  ⚠️  数字を入力してください")
 
     # 最大秒数
     while True:
@@ -105,25 +193,33 @@ def ask_clip_settings():
             max_duration = int(max_duration)
             if max_duration >= min_duration and max_duration <= 300:
                 break
-            print(f"{min_duration}〜300の範囲で入力してください")
+            print(f"  ⚠️  {min_duration}〜300の範囲で入力してください")
         except ValueError:
-            print("数字を入力してください")
+            print("  ⚠️  数字を入力してください")
 
-    print(f"\n→ {num_clips}本のクリップ（{min_duration}〜{max_duration}秒）を作成します\n")
+    print(f"\n  ✓ 設定完了: {num_clips}本のクリップ（{min_duration}〜{max_duration}秒）")
 
     return num_clips, min_duration, max_duration
 
 
 def parse_srt_file(srt_path):
     """SRTファイルを読み込んでエントリのリストを返す"""
-    print(f"  [LOG] SRTファイル読み込み: {srt_path.name}")
+    print(f"  📄 ファイル: {srt_path.name}")
 
-    with open(srt_path, 'r', encoding='utf-8') as f:
-        content = f.read()
+    try:
+        with open(srt_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+    except Exception as e:
+        print_error_box("ファイル読み込みエラー", str(e))
+        return None
 
     # SRTのエントリを抽出
     pattern = r'(\d+)\n(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})\n((?:.*(?:\n|$))+?)(?=\n\d+\n|\Z)'
     matches = re.findall(pattern, content, re.MULTILINE)
+
+    if not matches:
+        print_error_box("SRT解析エラー", "字幕エントリが見つかりませんでした", "SRTファイルの形式を確認してください")
+        return None
 
     entries = []
     for index, start, end, text in matches:
@@ -136,7 +232,13 @@ def parse_srt_file(srt_path):
                 'text': text
             })
 
-    print(f"  [OK] 総エントリ数: {len(entries)}")
+    print(f"  ✓ 総エントリ数: {len(entries)}")
+
+    # 動画の長さを推定
+    if entries:
+        last_time = entries[-1]['end']
+        print(f"  ✓ 動画長さ（推定）: {last_time}")
+
     return entries
 
 
@@ -150,31 +252,27 @@ def srt_time_to_seconds(time_str):
     return hours * 3600 + minutes * 60 + seconds
 
 
-def seconds_to_timecode(seconds):
-    """秒をタイムコード形式に変換"""
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = seconds % 60
-    return f"{hours:02d}:{minutes:02d}:{secs:06.3f}"
-
-
 def build_highlight_prompt(srt_content, num_clips, min_duration, max_duration):
     """盛り上がりポイント抽出用プロンプトを構築"""
 
-    prompt = f"""あなたは歯科矯正の専門家であり、コンテンツクリエイターです。
-以下は歯科矯正に関する会議・対談の字幕データです。
+    prompt = f"""# 役割
+あなたは矯正歯科を専門とする熟練の歯科医師であり、同時に優れた臨床教育コンテンツのエディターです。
+提供されるSRT（字幕）データから、歯科医師向けのショート動画（Instagram用）として最も価値の高い場面を{num_clips}本分、抽出してください。
 
-この字幕データから、Instagramのショートクリップとして切り出すべき「盛り上がりポイント」を{num_clips}個選んでください。
+# 抽出の優先基準（重要度の高い順）
+1. **臨床的な「気づき」や「コツ」**: 熟練医ならではの勘所や、教科書には載っていない実践的なテクニックが語られている場面。
+2. **意思決定のプロセス**: 診断の根拠、治療計画の選択理由（なぜその設計・装置を選んだのか）が明確に言語化されている場面。
+3. **即効性のある知見**: 明日の臨床からすぐに使える具体的な考え方や手技。
+4. **専門家同士の共鳴**: 臨床的な議論が深まり、参加者が「なるほど」「確かに」と強く同意している場面、または高度な技術論で盛り上がり（笑いも含め）が起きている場面。
 
-【選定基準】
-- 臨床的に興味深い知見や議論
-- 印象的なセリフや名言
-- 視聴者の関心を引く話題
-- 教育的価値のある内容
-- 驚きや発見がある瞬間
+# 除外する項目（徹底して削除してください）
+- 自己紹介、挨拶、登壇者の経歴紹介。
+- 「声は聞こえますか？」「画面共有が見えますか？」といった事務的なやり取り。
+- 本題に関わりのない世間話や雑談。
+- 内容が薄く、具体的な学びが得られない冗長な解説。
 
-【出力形式】
-以下のJSON形式で出力してください：
+# 出力形式
+以下のJSON形式で**必ず**出力してください：
 
 ```json
 [
@@ -183,26 +281,26 @@ def build_highlight_prompt(srt_content, num_clips, min_duration, max_duration):
     "start_time": "00:05:30.000",
     "end_time": "00:06:15.000",
     "duration_seconds": 45,
-    "title": "クリップのタイトル",
+    "title": "クリップのタイトル（簡潔に）",
     "key_quote": "「印象的なセリフをここに」",
-    "reason": "選定理由",
+    "reason": "選定理由（なぜこの場面が価値があるか）",
     "highlight_text": "この部分の字幕テキスト要約"
-  }},
-  ...
+  }}
 ]
 ```
 
-【制約】
-- 各クリップは{min_duration}〜{max_duration}秒の長さ
-- クリップ同士が重複しないようにする
-- 話の途中で切れないよう、文脈を考慮する
+# 制約
+- 各クリップは **{min_duration}〜{max_duration}秒** の長さ
+- クリップ同士が **重複しない** ようにする
+- 話の途中で切れないよう、**文脈を考慮** する
 - start_timeは話が始まる少し前（2-3秒前）から
 - end_timeは話が終わった少し後（1-2秒後）まで
+- **必ず{num_clips}本** 抽出すること
 
-【字幕データ】
+# 字幕データ
 {srt_content}
 
-【出力】"""
+# 出力（JSONのみ、説明不要）"""
 
     return prompt
 
@@ -216,6 +314,7 @@ def build_instagram_prompt(clip_info):
 タイトル: {clip_info['title']}
 印象的なセリフ: {clip_info['key_quote']}
 内容要約: {clip_info['highlight_text']}
+選定理由: {clip_info.get('reason', '')}
 
 【トーン】
 - 煽らない、静的だが熱意のある文章
@@ -247,50 +346,127 @@ def build_instagram_prompt(clip_info):
     return prompt
 
 
-def call_gemini_api(client, prompt, task_name="API呼び出し"):
-    """Gemini APIを呼び出し"""
-    spinner = Spinner(task_name)
+def call_gemini_api_with_timeout(client, prompt, task_name="API呼び出し", timeout=None):
+    """Gemini APIを呼び出し（タイムアウト付き）"""
+    if timeout is None:
+        timeout = CONFIG["api_timeout"]
+
+    spinner = Spinner(task_name, warn_after=60)
     spinner.start()
-    try:
-        response = client.chat.completions.create(
-            model=CONFIG["model"],
-            messages=[
-                {"role": "user", "content": prompt}
-            ]
+
+    result = {"response": None, "error": None}
+
+    def api_call():
+        try:
+            response = client.chat.completions.create(
+                model=CONFIG["model"],
+                messages=[
+                    {"role": "user", "content": prompt}
+                ]
+            )
+            result["response"] = response.choices[0].message.content
+        except Exception as e:
+            result["error"] = str(e)
+
+    # スレッドでAPI呼び出し
+    thread = threading.Thread(target=api_call)
+    thread.start()
+    thread.join(timeout=timeout)
+
+    if thread.is_alive():
+        # タイムアウト
+        spinner.stop(success=False, message=f"{task_name} (タイムアウト {timeout}秒)")
+        print_error_box(
+            "API タイムアウト",
+            f"API呼び出しが{timeout}秒以上応答しませんでした",
+            "ネットワーク接続を確認するか、後でリトライしてください"
         )
-        spinner.stop(success=True)
-        return response.choices[0].message.content
-    except Exception as e:
-        spinner.stop(success=False)
-        print(f"\n  ╔══════════════════════════════════════════════════╗")
-        print(f"  ║  ERROR: API呼び出しエラー                        ║")
-        print(f"  ╠══════════════════════════════════════════════════╣")
-        print(f"  ║  {str(e)[:48]:<48} ║")
-        print(f"  ╚══════════════════════════════════════════════════╝\n")
         return None
 
+    if result["error"]:
+        spinner.stop(success=False)
+        print_error_box("API エラー", result["error"])
+        return None
 
-def parse_highlight_response(response_text):
+    spinner.stop(success=True)
+    return result["response"]
+
+
+def call_gemini_api_with_retry(client, prompt, task_name="API呼び出し", tracker=None):
+    """リトライ機能付きAPI呼び出し"""
+    max_retries = CONFIG["max_retries"]
+
+    for attempt in range(max_retries + 1):
+        if attempt > 0:
+            print(f"  🔄 リトライ {attempt}/{max_retries}...")
+            time.sleep(CONFIG["retry_delay"])
+
+        response = call_gemini_api_with_timeout(client, prompt, task_name)
+
+        if response:
+            return response
+
+        if tracker:
+            tracker.add_error(f"{task_name}: 試行 {attempt + 1} 失敗")
+
+    return None
+
+
+def parse_highlight_response(response_text, tracker=None):
     """AIの回答からJSONを抽出"""
+    if not response_text:
+        return None
+
     # JSONブロックを抽出
     json_match = re.search(r'```json\s*([\s\S]*?)\s*```', response_text)
     if json_match:
         json_str = json_match.group(1)
     else:
-        # JSONブロックがない場合は全体をパース試行
-        json_str = response_text
+        # JSONブロックがない場合、配列を探す
+        array_match = re.search(r'\[\s*\{[\s\S]*\}\s*\]', response_text)
+        if array_match:
+            json_str = array_match.group(0)
+        else:
+            json_str = response_text
 
     try:
         clips = json.loads(json_str)
+        if not isinstance(clips, list):
+            raise ValueError("JSONが配列形式ではありません")
+        if len(clips) == 0:
+            raise ValueError("クリップが0件です")
+
+        # 必須フィールドのチェック
+        required_fields = ['start_time', 'end_time', 'title']
+        for i, clip in enumerate(clips):
+            missing = [f for f in required_fields if f not in clip]
+            if missing:
+                print(f"  ⚠️  クリップ{i+1}: 不足フィールド {missing}")
+                # デフォルト値を設定
+                if 'title' not in clip:
+                    clip['title'] = f"クリップ{i+1}"
+                if 'key_quote' not in clip:
+                    clip['key_quote'] = ""
+                if 'highlight_text' not in clip:
+                    clip['highlight_text'] = ""
+
         return clips
+
     except json.JSONDecodeError as e:
-        print(f"  [ERROR] JSON解析エラー: {e}")
+        print_error_box("JSON解析エラー", f"位置 {e.pos}: {e.msg}")
+        if tracker:
+            tracker.add_error(f"JSON解析失敗: {e.msg}")
+        return None
+    except ValueError as e:
+        print_error_box("データ形式エラー", str(e))
+        if tracker:
+            tracker.add_error(f"データ形式エラー: {e}")
         return None
 
 
-def extract_clip_with_ffmpeg(video_path, output_path, start_time, end_time, clip_num):
-    """ffmpegでクリップを切り出し"""
-    spinner = Spinner(f"クリップ {clip_num} を切り出し中")
+def extract_clip_with_ffmpeg(video_path, output_path, start_time, end_time, clip_num, tracker=None):
+    """ffmpegでクリップを切り出し（タイムアウト付き）"""
+    spinner = Spinner(f"クリップ {clip_num} を切り出し中", warn_after=60)
     spinner.start()
 
     try:
@@ -299,61 +475,107 @@ def extract_clip_with_ffmpeg(video_path, output_path, start_time, end_time, clip
         end_sec = srt_time_to_seconds(end_time)
         duration = end_sec - start_sec
 
+        if duration <= 0:
+            spinner.stop(success=False)
+            print_error_box("タイムコードエラー", f"開始時間が終了時間より後です: {start_time} -> {end_time}")
+            if tracker:
+                tracker.add_error(f"クリップ{clip_num}: タイムコードエラー")
+            return False
+
         cmd = [
             'ffmpeg',
-            '-y',  # 上書き
-            '-ss', str(start_sec),  # 開始位置
-            '-i', str(video_path),  # 入力
-            '-t', str(duration),  # 長さ
-            '-c:v', 'libx264',  # ビデオコーデック
-            '-c:a', 'aac',  # オーディオコーデック
+            '-y',
+            '-ss', str(start_sec),
+            '-i', str(video_path),
+            '-t', str(duration),
+            '-c:v', 'libx264',
+            '-c:a', 'aac',
             '-preset', 'fast',
             '-crf', '23',
+            '-loglevel', 'error',
             str(output_path)
         ]
 
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True
+            text=True,
+            timeout=CONFIG["ffmpeg_timeout"]
         )
 
         if result.returncode == 0:
-            spinner.stop(success=True)
-            return True
+            # ファイルサイズ確認
+            if output_path.exists():
+                size = output_path.stat().st_size
+                if size < 1000:  # 1KB未満は失敗とみなす
+                    spinner.stop(success=False)
+                    print_error_box("出力ファイルエラー", "生成されたファイルが小さすぎます")
+                    if tracker:
+                        tracker.add_error(f"クリップ{clip_num}: 出力ファイルが小さすぎる")
+                    return False
+
+                size_str = f"{size/1024/1024:.1f}MB" if size > 1024*1024 else f"{size/1024:.0f}KB"
+                spinner.stop(success=True, message=f"クリップ {clip_num} ({duration:.0f}秒, {size_str})")
+                return True
+            else:
+                spinner.stop(success=False)
+                print_error_box("出力ファイルエラー", "ファイルが生成されませんでした")
+                return False
         else:
             spinner.stop(success=False)
-            print(f"  [ERROR] ffmpeg error: {result.stderr[:200]}")
+            error_msg = result.stderr[:200] if result.stderr else "不明なエラー"
+            print_error_box("ffmpeg エラー", error_msg)
+            if tracker:
+                tracker.add_error(f"クリップ{clip_num}: ffmpegエラー")
             return False
 
+    except subprocess.TimeoutExpired:
+        spinner.stop(success=False)
+        print_error_box("ffmpeg タイムアウト", f"{CONFIG['ffmpeg_timeout']}秒以上かかっています")
+        if tracker:
+            tracker.add_error(f"クリップ{clip_num}: ffmpegタイムアウト")
+        return False
     except Exception as e:
         spinner.stop(success=False)
-        print(f"  [ERROR] {e}")
+        print_error_box("予期せぬエラー", str(e))
+        if tracker:
+            tracker.add_error(f"クリップ{clip_num}: {e}")
         return False
 
 
 def main():
     """メイン処理"""
-    print("=" * 60)
-    print("Video Clip Extractor - Gemini AI")
-    print("ショートクリップ自動生成ツール")
+    print("\n" + "=" * 60)
+    print("  🎬 Video Clip Extractor - Gemini AI")
+    print("  ショートクリップ自動生成ツール")
     print("=" * 60)
 
     # APIキーの確認
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        print("\nエラー: 環境変数 GEMINI_API_KEY が設定されていません。")
-        print("以下のコマンドで設定してください:")
-        print('  export GEMINI_API_KEY="your-api-key-here"')
+        print_error_box(
+            "環境変数エラー",
+            "GEMINI_API_KEY が設定されていません",
+            "export GEMINI_API_KEY='your-key' を実行してください"
+        )
         sys.exit(1)
+    print("  ✓ GEMINI_API_KEY: 設定済み")
 
     # ffmpegの確認
     try:
-        subprocess.run(['ffmpeg', '-version'], capture_output=True, check=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print("\nエラー: ffmpeg がインストールされていません。")
-        print("以下のコマンドでインストールしてください:")
-        print("  brew install ffmpeg")
+        result = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            # バージョン情報の1行目を取得
+            version_line = result.stdout.split('\n')[0] if result.stdout else "不明"
+            print(f"  ✓ ffmpeg: {version_line[:50]}")
+        else:
+            raise Exception("ffmpegの実行に失敗")
+    except Exception as e:
+        print_error_box(
+            "ffmpeg エラー",
+            "ffmpeg がインストールされていないか、実行できません",
+            "brew install ffmpeg を実行してください"
+        )
         sys.exit(1)
 
     # OpenAI クライアントをGemini用に設定
@@ -364,10 +586,13 @@ def main():
 
     # コマンドライン引数の確認
     if len(sys.argv) < 3:
-        print("\n使い方: python3 extract_clips.py <動画ファイル> <SRTファイル>")
+        print("\n" + "-" * 60)
+        print("使い方: python3 extract_clips.py <動画> <SRT>")
+        print("-" * 60)
         print("\n例:")
         print("  python3 extract_clips.py video.mp4 subtitles.srt")
-        print("\nまたは、スクリプト名の後にファイルをドラッグ&ドロップ")
+        print("\nまたは、clip-extract コマンドでファイルをドラッグ&ドロップ:")
+        print("  clip-extract [動画をドラッグ] [SRTをドラッグ]")
         sys.exit(1)
 
     video_path = Path(sys.argv[1])
@@ -375,30 +600,38 @@ def main():
 
     # ファイル存在確認
     if not video_path.exists():
-        print(f"エラー: 動画ファイルが見つかりません: {video_path}")
+        print_error_box("ファイルエラー", f"動画ファイルが見つかりません: {video_path.name}")
         sys.exit(1)
 
     if not srt_path.exists():
-        print(f"エラー: SRTファイルが見つかりません: {srt_path}")
+        print_error_box("ファイルエラー", f"SRTファイルが見つかりません: {srt_path.name}")
         sys.exit(1)
 
-    print(f"\n動画ファイル: {video_path.name}")
-    print(f"SRTファイル:  {srt_path.name}")
+    # ファイル情報表示
+    video_size = video_path.stat().st_size / (1024 * 1024)
+    print(f"\n  📹 動画: {video_path.name} ({video_size:.1f} MB)")
+    print(f"  📄 SRT:  {srt_path.name}")
 
     # クリップ設定を確認
     num_clips, min_duration, max_duration = ask_clip_settings()
+
+    # 進捗トラッカー初期化（ステップ数: SRT解析、盛り上がり検出、ffmpeg、Instagram投稿文）
+    tracker = ProgressTracker(total_steps=4)
 
     # 出力フォルダを作成
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_folder = Path(__file__).parent / f"output_{timestamp}"
     output_folder.mkdir(exist_ok=True)
-    print(f"出力フォルダ: {output_folder.name}")
+    print(f"\n  📁 出力フォルダ: {output_folder.name}")
 
-    # SRTファイルを読み込む
-    print("\n" + "-" * 50)
-    print("【ステップ1】SRTファイル解析")
-    print("-" * 50)
+    # ===== ステップ1: SRTファイル解析 =====
+    tracker.next_step("SRTファイル解析")
     entries = parse_srt_file(srt_path)
+
+    if not entries:
+        print_error_box("処理中断", "SRTファイルの解析に失敗しました")
+        tracker.summary()
+        sys.exit(1)
 
     # SRT内容を文字列化
     srt_content = "\n".join([
@@ -406,106 +639,148 @@ def main():
         for e in entries
     ])
 
-    # 盛り上がりポイントを抽出
-    print("\n" + "-" * 50)
-    print("【ステップ2】Gemini AIで盛り上がりポイントを検出")
-    print("-" * 50)
+    # ===== ステップ2: 盛り上がりポイント検出 =====
+    tracker.next_step("Gemini AIで盛り上がりポイントを検出")
+
+    print(f"  📊 字幕データサイズ: {len(srt_content):,} 文字")
+    print(f"  🎯 抽出目標: {num_clips}本 ({min_duration}〜{max_duration}秒)")
 
     highlight_prompt = build_highlight_prompt(srt_content, num_clips, min_duration, max_duration)
-    highlight_response = call_gemini_api(client, highlight_prompt, "盛り上がりポイント検出")
+    highlight_response = call_gemini_api_with_retry(
+        client,
+        highlight_prompt,
+        "盛り上がりポイント検出",
+        tracker
+    )
 
     if not highlight_response:
-        print("エラー: 盛り上がりポイントの検出に失敗しました")
+        print_error_box("処理中断", "盛り上がりポイントの検出に失敗しました")
+        tracker.summary()
         sys.exit(1)
 
-    clips = parse_highlight_response(highlight_response)
+    clips = parse_highlight_response(highlight_response, tracker)
+
     if not clips:
-        print("エラー: 盛り上がりポイントの解析に失敗しました")
-        # レスポンスをファイルに保存してデバッグ用
+        # デバッグ用にレスポンスを保存
         debug_path = output_folder / "debug_response.txt"
         with open(debug_path, 'w', encoding='utf-8') as f:
             f.write(highlight_response)
-        print(f"  デバッグ用レスポンスを保存: {debug_path}")
+        print(f"  💾 デバッグ用レスポンスを保存: {debug_path.name}")
+        print_error_box("処理中断", "盛り上がりポイントの解析に失敗しました")
+        tracker.summary()
         sys.exit(1)
 
-    print(f"\n  検出されたクリップ: {len(clips)}個")
+    print(f"\n  ✓ 検出されたクリップ: {len(clips)}個")
+    print(f"\n  {'─'*55}")
     for i, clip in enumerate(clips, 1):
         duration = clip.get('duration_seconds', '?')
-        print(f"    {i}. {clip['title']} ({duration}秒)")
+        title = clip.get('title', 'タイトルなし')[:35]
+        print(f"  {i}. [{duration:>3}秒] {title}")
+    print(f"  {'─'*55}")
 
-    # クリップを切り出し
-    print("\n" + "-" * 50)
-    print("【ステップ3】ffmpegでクリップを切り出し")
-    print("-" * 50)
+    # ===== ステップ3: ffmpegでクリップ切り出し =====
+    tracker.next_step("ffmpegでクリップを切り出し")
+
+    success_count = 0
+    fail_count = 0
 
     for i, clip in enumerate(clips, 1):
-        clip_filename = f"clip_{i:02d}_{clip['title'][:20].replace(' ', '_').replace('/', '_')}.mp4"
+        # ファイル名をサニタイズ
+        safe_title = re.sub(r'[^\w\s\-]', '', clip.get('title', ''))[:20].strip().replace(' ', '_')
+        if not safe_title:
+            safe_title = f"clip"
+        clip_filename = f"clip_{i:02d}_{safe_title}.mp4"
         clip_path = output_folder / clip_filename
+
+        print(f"\n  ▶ クリップ {i}/{len(clips)}: {clip.get('title', '')[:30]}")
+        print(f"    {clip['start_time']} → {clip['end_time']}")
 
         success = extract_clip_with_ffmpeg(
             video_path,
             clip_path,
             clip['start_time'],
             clip['end_time'],
-            i
+            i,
+            tracker
         )
 
         if success:
             clip['output_file'] = clip_filename
+            success_count += 1
+        else:
+            clip['output_file'] = None
+            fail_count += 1
 
-    # Instagram投稿文を生成
-    print("\n" + "-" * 50)
-    print("【ステップ4】Instagram投稿文を生成")
-    print("-" * 50)
+    print(f"\n  📊 結果: 成功 {success_count}/{len(clips)}, 失敗 {fail_count}/{len(clips)}")
+
+    # ===== ステップ4: Instagram投稿文を生成 =====
+    tracker.next_step("Instagram投稿文を生成")
 
     all_captions = []
     for i, clip in enumerate(clips, 1):
-        print(f"\n▶ クリップ {i}: {clip['title']}")
+        if not clip.get('output_file'):
+            print(f"\n  ⏭️  クリップ {i}: スキップ（動画生成失敗）")
+            continue
+
+        print(f"\n  ▶ クリップ {i}/{len(clips)}: {clip.get('title', '')[:30]}")
 
         instagram_prompt = build_instagram_prompt(clip)
-        caption = call_gemini_api(client, instagram_prompt, f"投稿文生成 (クリップ{i})")
+        caption = call_gemini_api_with_retry(
+            client,
+            instagram_prompt,
+            f"投稿文生成",
+            tracker
+        )
 
         if caption:
             clip['instagram_caption'] = caption
             all_captions.append({
                 'clip_number': i,
-                'title': clip['title'],
+                'title': clip.get('title', ''),
                 'filename': clip.get('output_file', 'N/A'),
                 'caption': caption
             })
+            print(f"  ✓ 投稿文生成完了")
         else:
             clip['instagram_caption'] = "(生成失敗)"
+            print(f"  ✗ 投稿文生成失敗")
 
         # レート制限対策
         if i < len(clips):
             time.sleep(1)
 
     # 投稿文をテキストファイルに保存
-    captions_path = output_folder / "instagram_captions.txt"
-    with open(captions_path, 'w', encoding='utf-8') as f:
-        f.write("=" * 60 + "\n")
-        f.write("Instagram 投稿文一覧\n")
-        f.write(f"生成日時: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write("=" * 60 + "\n\n")
+    if all_captions:
+        captions_path = output_folder / "instagram_captions.txt"
+        with open(captions_path, 'w', encoding='utf-8') as f:
+            f.write("=" * 60 + "\n")
+            f.write("Instagram 投稿文一覧\n")
+            f.write(f"生成日時: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("=" * 60 + "\n\n")
 
-        for cap in all_captions:
-            f.write("-" * 60 + "\n")
-            f.write(f"【クリップ {cap['clip_number']}】{cap['title']}\n")
-            f.write(f"ファイル: {cap['filename']}\n")
-            f.write("-" * 60 + "\n")
-            f.write(f"{cap['caption']}\n\n")
+            for cap in all_captions:
+                f.write("-" * 60 + "\n")
+                f.write(f"【クリップ {cap['clip_number']}】{cap['title']}\n")
+                f.write(f"ファイル: {cap['filename']}\n")
+                f.write("-" * 60 + "\n")
+                f.write(f"{cap['caption']}\n\n")
+
+        print(f"\n  ✓ 投稿文保存: {captions_path.name}")
 
     # クリップ情報をJSONで保存
     info_path = output_folder / "clips_info.json"
     with open(info_path, 'w', encoding='utf-8') as f:
         json.dump(clips, f, ensure_ascii=False, indent=2)
 
-    # 完了
-    print("\n" + "=" * 60)
-    print("処理完了!")
-    print("=" * 60)
-    print(f"\n出力フォルダ: {output_folder}")
-    print(f"\n生成されたファイル:")
+    # ===== 処理完了 =====
+    tracker.summary()
+
+    print(f"\n{'='*60}")
+    print(f"  🎉 処理完了!")
+    print(f"{'='*60}")
+    print(f"\n  📁 出力フォルダ: {output_folder}")
+    print(f"\n  生成されたファイル:")
+
     for f in sorted(output_folder.iterdir()):
         size = f.stat().st_size
         if size > 1024 * 1024:
@@ -514,10 +789,11 @@ def main():
             size_str = f"{size / 1024:.1f} KB"
         else:
             size_str = f"{size} B"
-        print(f"  - {f.name} ({size_str})")
 
-    print(f"\nInstagram投稿文: {captions_path.name}")
-    print("=" * 60)
+        icon = "🎬" if f.suffix == '.mp4' else "📄"
+        print(f"    {icon} {f.name} ({size_str})")
+
+    print(f"\n{'='*60}\n")
 
 
 if __name__ == "__main__":

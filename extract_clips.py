@@ -591,8 +591,8 @@ def main():
         print("-" * 60)
         print("\n例:")
         print("  python3 extract_clips.py video.mp4 subtitles.srt")
-        print("\nまたは、clip-extract コマンドでファイルをドラッグ&ドロップ:")
-        print("  clip-extract [動画をドラッグ] [SRTをドラッグ]")
+        print("\nまたは、shortclip コマンドでファイルをドラッグ&ドロップ:")
+        print("  shortclip [動画をドラッグ] [SRTをドラッグ]")
         sys.exit(1)
 
     video_path = Path(sys.argv[1])

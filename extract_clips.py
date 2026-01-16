@@ -167,11 +167,11 @@ def ask_clip_settings():
     # クリップ数
     while True:
         try:
-            num_clips = input("\n何本のクリップを作成しますか？ [1-20]: ").strip()
+            num_clips = input("\n何本のクリップを作成しますか？ [1-50]: ").strip()
             num_clips = int(num_clips)
-            if 1 <= num_clips <= 20:
+            if 1 <= num_clips <= 50:
                 break
-            print("  ⚠️  1〜20の範囲で入力してください")
+            print("  ⚠️  1〜50の範囲で入力してください")
         except ValueError:
             print("  ⚠️  数字を入力してください")
 
